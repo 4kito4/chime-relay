@@ -27,6 +27,7 @@ html, body {
 }
 body { padding: 12px 12px 40px; max-width: 560px; margin: 0 auto; }
 h1 { font-size: 19px; margin: 4px 0 12px; font-weight: 600; letter-spacing: .02em; }
+h1 small { font-size: 12px; font-weight: 500; color: var(--dim); margin-left: 8px; letter-spacing: 0; }
 h2 { font-size: 15px; margin: 0 0 10px; color: var(--dim); font-weight: 600; }
 
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
@@ -92,7 +93,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
 #logFoot { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; }
 </style>
 
-<h1>チャイム検知リレー</h1>
+<h1>チャイム検知リレー <small id="appVersion"></small></h1>
 
 <div id="banner"></div>
 
@@ -119,6 +120,11 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
     <label for="cooldownSec">クールダウン（秒）</label>
     <input type="number" id="cooldownSec" min="1" max="600" step="1">
     <div class="hint">検知後この時間は再通知しません。30 秒で 1 回の来訪につき通知 1 通になります。</div>
+
+    <div class="row"><input type="checkbox" id="keepAlive"><span>画面オフ対策（微小音を再生）</span></div>
+    <div class="hint">40 Hz・音量 0.01 の音を鳴らし続けて、タブが通話中として扱われるようにします。
+      人間にはほぼ聞こえず、検知帯域（500〜1000 Hz）からも離れているので誤検知しません。
+      画面を消すと検知が止まる場合はオンのままにしてください。</div>
 
     <button id="testBtn">テスト通知を送る</button>
   </div>
@@ -531,6 +537,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
 (function () {
 
   /* ------------------------------------------------------------------ 定数 */
+  var APP_VERSION = '1.1';      // 変更のたびに必ず上げる（Pages のキャッシュ更新確認用）
   var PARAMS = JSON.parse(document.getElementById('chime-params').textContent);
   var LS_CONFIG = 'chime-relay.config.v1';
   var LS_LOG = 'chime-relay.log.v1';
@@ -539,6 +546,8 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
   var STALE_MS = 5000;          // これ以上フレームが来なければ警告
   var METER_MAX_DB = 60;        // メーターの上限
   var RETRY_DELAYS_MS = [2000, 5000, 15000];
+  var KEEPALIVE_HZ = 40;        // 画面オフ対策。可聴下限付近＋スマホのスピーカーではほぼ再生されない
+  var KEEPALIVE_GAIN = 0.01;    // 検知帯域 500-1000 Hz から十分離れているので自己誤検知しない
   var LABEL = { entrance: 'エントランス', door: '玄関前' };
   var BODY = { entrance: 'エントランスから呼び出し！', door: '玄関前で呼び出し！' };
 
@@ -549,8 +558,8 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
     toggleBtn: $('toggleBtn'), settingsHead: $('settingsHead'), settingsBody: $('settingsBody'),
     settingsCaret: $('settingsCaret'), serverUrl: $('serverUrl'), topic: $('topic'),
     patEntrance: $('patEntrance'), patDoor: $('patDoor'), cooldownSec: $('cooldownSec'),
-    testBtn: $('testBtn'), meters: $('meters'), logList: $('logList'),
-    logCount: $('logCount'), clearLogBtn: $('clearLogBtn')
+    keepAlive: $('keepAlive'), testBtn: $('testBtn'), meters: $('meters'), logList: $('logList'),
+    logCount: $('logCount'), clearLogBtn: $('clearLogBtn'), appVersion: $('appVersion')
   };
 
   /* ------------------------------------------------------------------ 状態 */
@@ -558,7 +567,8 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
   var logEntries = loadLog();
   var running = false;
   var audioCtx = null, stream = null, analyser = null, workletNode = null,
-      zeroGain = null, sourceNode = null, fallbackTimer = null;
+      zeroGain = null, sourceNode = null, fallbackTimer = null,
+      keepAliveOsc = null, keepAliveGain = null;
   var detector = null, specBuf = null;
   var lastFrameAt = 0, frameCount = 0, clockSource = '-';
   var wakeLock = null, wakeState = '未取得';
@@ -567,7 +577,8 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
 
   /* ------------------------------------------- 設定・ログの永続化 */
   function loadConfig() {
-    var d = { serverUrl: 'https://ntfy.sh', topic: '', entrance: true, door: true, cooldownSec: 30 };
+    var d = { serverUrl: 'https://ntfy.sh', topic: '', entrance: true, door: true,
+              cooldownSec: 30, keepAlive: true };
     try {
       var raw = localStorage.getItem(LS_CONFIG);
       if (raw) {
@@ -756,6 +767,48 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
     'registerProcessor("chime-clock", ChimeClock);'
   ].join('\n');
 
+  /*
+   * 画面オフ対策。Chrome for Android は「マイク入力と音声再生が同時に生きているタブ」を
+   * 通話相当として扱い、画面オフでも凍結しない。無音（gain 0）だと再生と判定されないため、
+   * 40 Hz・音量 0.01 のサイン波を鳴らし続ける。
+   */
+  function startKeepAlive() {
+    if (!cfg.keepAlive || !audioCtx || keepAliveOsc) return !!keepAliveOsc;
+    try {
+      keepAliveOsc = audioCtx.createOscillator();
+      keepAliveOsc.type = 'sine';
+      keepAliveOsc.frequency.value = KEEPALIVE_HZ;
+      keepAliveGain = audioCtx.createGain();
+      keepAliveGain.gain.value = KEEPALIVE_GAIN;
+      keepAliveOsc.connect(keepAliveGain);
+      keepAliveGain.connect(audioCtx.destination);
+      keepAliveOsc.start();
+      return true;
+    } catch (e) {
+      log('err', 'キープアライブ音を開始できませんでした: ' + e.message);
+      keepAliveOsc = null; keepAliveGain = null;
+      return false;
+    }
+  }
+  function stopKeepAlive() {
+    if (keepAliveOsc) { try { keepAliveOsc.stop(); keepAliveOsc.disconnect(); } catch (e) {} keepAliveOsc = null; }
+    if (keepAliveGain) { try { keepAliveGain.disconnect(); } catch (e) {} keepAliveGain = null; }
+  }
+
+  /* マイクトラックの死活監視。「ページは生きているがマイクだけ死んだ」状態を切り分ける */
+  function watchTrack(track) {
+    if (!track || !track.addEventListener) return;
+    track.addEventListener('ended', function () {
+      log('err', 'マイクトラックが終了しました（ended）。監視を停止して再開してください。');
+    });
+    track.addEventListener('mute', function () {
+      log('warn', 'マイクが無音化されました（mute）。他アプリにマイクを奪われた可能性があります。');
+    });
+    track.addEventListener('unmute', function () {
+      log('info', 'マイクが復帰しました（unmute）');
+    });
+  }
+
   function onFrame() {
     var now = performance.now();
     if (now - lastFrameAt < FRAME_GUARD_MS) return;   // AudioWorklet と setInterval の二重処理を防ぐ
@@ -811,6 +864,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
       var st = track && track.getSettings ? track.getSettings() : {};
       log('info', 'マイク取得: ' + (track ? track.label || '(名称なし)' : '?') +
         ' [EC=' + st.echoCancellation + ' NS=' + st.noiseSuppression + ' AGC=' + st.autoGainControl + ']');
+      watchTrack(track);
 
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       return audioCtx.resume().catch(function () { /* 既に running */ });
@@ -871,8 +925,10 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
       el.toggleBtn.textContent = '監視を停止';
       collapseSettings(true);
       hideBanner();
-      log('info', '監視を開始しました（' + Math.round(audioCtx.sampleRate) + ' Hz, fftSize ' +
-        analyser.fftSize + ', smoothing ' + analyser.smoothingTimeConstant + ', クールダウン ' + cfg.cooldownSec + '秒）');
+      var kaOn = startKeepAlive();
+      log('info', '監視を開始しました v' + APP_VERSION + '（' + Math.round(audioCtx.sampleRate) + ' Hz, fftSize ' +
+        analyser.fftSize + ', smoothing ' + analyser.smoothingTimeConstant + ', クールダウン ' + cfg.cooldownSec + '秒, ' +
+        'キープアライブ音: ' + (kaOn ? '有効(' + KEEPALIVE_HZ + 'Hz)' : '無効') + '）');
       refreshStatus();
       acquireWakeLock();
     }).catch(function (e) {
@@ -892,6 +948,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
   function stop(silent) {
     running = false;
     if (fallbackTimer) { clearInterval(fallbackTimer); fallbackTimer = null; }
+    stopKeepAlive();
     if (workletNode) { try { workletNode.port.onmessage = null; workletNode.disconnect(); } catch (e) {} workletNode = null; }
     if (analyser) { try { analyser.disconnect(); } catch (e) {} }
     if (sourceNode) { try { sourceNode.disconnect(); } catch (e) {} sourceNode = null; }
@@ -971,17 +1028,23 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
     node.value = cfg[key];
     node.addEventListener('change', function () { cfg[key] = node.value; saveConfig(); });
   }
-  function bindCheck(node, key) {
+  function bindCheck(node, key, label, onChanged) {
     node.checked = !!cfg[key];
     node.addEventListener('change', function () {
       cfg[key] = node.checked; saveConfig();
-      log('info', (key === 'entrance' ? 'エントランス' : '玄関前') + 'の検知を' + (node.checked ? '有効' : '無効') + 'にしました');
+      log('info', label + 'を' + (node.checked ? '有効' : '無効') + 'にしました');
+      if (onChanged) onChanged(node.checked);
     });
   }
   bindText(el.serverUrl, 'serverUrl');
   bindText(el.topic, 'topic');
-  bindCheck(el.patEntrance, 'entrance');
-  bindCheck(el.patDoor, 'door');
+  bindCheck(el.patEntrance, 'entrance', 'エントランスの検知');
+  bindCheck(el.patDoor, 'door', '玄関前の検知');
+  bindCheck(el.keepAlive, 'keepAlive', 'キープアライブ音', function (on) {
+    if (!running) return;                       // 次回開始時に反映される
+    if (on) { if (startKeepAlive()) log('info', 'キープアライブ音を再生中（' + KEEPALIVE_HZ + 'Hz）'); }
+    else stopKeepAlive();
+  });
   el.cooldownSec.value = cfg.cooldownSec;
   el.cooldownSec.addEventListener('change', function () {
     var v = clampCooldown(el.cooldownSec.value);
@@ -1006,6 +1069,7 @@ input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
   });
 
   /* ---------------------------------------------------------------- 初期化 */
+  el.appVersion.textContent = 'v' + APP_VERSION;
   buildMeters();
   renderLog();
   collapseSettings(false);
